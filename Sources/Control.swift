@@ -1,0 +1,286 @@
+import AppKit
+import CoreBluetooth
+
+enum Phase:String {case idle,opening,recording,settling,ready}
+final class Control {
+    let display=Indicator()
+    let lease=OutputLease()
+    var route:Route?
+    var serial:Serial?
+    var virtual:UInt32=0
+    var paused=false, leaving=false, connected=false, suspended=false
+    var nextConnect=0.0, waitUntil=0.0, lastPulse=0.0, lastRetry=0.0, nextMonitor=0.0, nextPoll=0.0, blockedUntil=0.0
+    var activeTarget:Target?
+    var phase:Phase = .idle
+    var confirm:Confirmation?
+    var filter=PulseFilter()
+    var latch=SafetyLatch()
+    var faults=0, revision=0
+    var pcm=false
+    var visibleAt=Double.infinity, entered=0.0, lastMeter=0.0, lastAudio=0.0
+    var total=0, errors=0
+    var listeners=[NSObjectProtocol]()
+    var benchOnly=CommandLine.arguments.contains("--bench")
+    var info="",noticeUntil=0.0
+    var utility: NSObjectProtocol?
+    init(){
+        display.flip={ [weak self] in self?.toggle() }
+        display.retry={ [weak self] in self?.reconnect() }
+        display.resume={ [weak self] in self?.resumeAfterCancellation() }
+        display.opened={ [weak self] in
+            guard let s=self else{return}
+            s.blockedUntil=max(s.blockedUntil,elapsed+1)
+            if s.phase != .idle {s.abort("已打开菜单")}
+            s.updateMenu()
+        }
+        let center=NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.didActivateApplicationNotification,NSWorkspace.activeSpaceDidChangeNotification,NSWorkspace.willSleepNotification,NSWorkspace.didWakeNotification,NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.sessionDidBecomeActiveNotification,NSWorkspace.screensDidSleepNotification,NSWorkspace.screensDidWakeNotification] {
+            let token=center.addObserver(forName:event,object:nil,queue:.main){[weak self] n in
+                guard let s=self else{return}
+                s.blockedUntil=max(s.blockedUntil,elapsed+0.65)
+                if s.phase != .idle {s.abort("应用或桌面已切换",stopKey:false)}
+                if [NSWorkspace.willSleepNotification,NSWorkspace.screensDidSleepNotification,NSWorkspace.sessionDidResignActiveNotification].contains(n.name){
+                    s.suspended=true;s.closeLink("sleep");s.lease.restore();s.info=""
+                } else if [NSWorkspace.didWakeNotification,NSWorkspace.screensDidWakeNotification,NSWorkspace.sessionDidBecomeActiveNotification].contains(n.name){
+                    s.suspended=false;s.nextConnect=elapsed+2
+                }
+            }
+            listeners.append(token)
+        }
+        updateMenu()
+    }
+    func updateMenu(){display.update(paused:paused,locked:latch.locked,leased:lease.changed)}
+    func message(_ value:String,_ detail:String,_ icon:String="mic",_ time:Double=0,_ color:NSColor = .systemMint){
+        let id=value+detail
+        if id==info && time==0 {return}
+        info=id;noticeUntil=time>0 ? elapsed+time:0
+        display.status(value,detail,icon,flash:time,color:color)
+        updateMenu()
+    }
+    func idleStatus(){
+        if paused {message("已暂停","点击菜单继续","pause.circle");return}
+        if connected && elapsed>noticeUntil && phase == .idle {
+            if latch.locked {showLock(0);return}
+            message("就绪","点击输入框，按一下开始","waveform")
+        }
+    }
+    func closeLink(_ reason:String){
+        connected=false
+        if phase != .idle {abort("连接已停止",stopKey:false)}
+        serial?.stop(reason)
+    }
+    func toggle(){
+        paused.toggle()
+        logEvent("paused",["value":paused])
+        if paused {
+            abort("手动暂停");closeLink("pause")
+            lease.restore();route=nil
+            idleStatus()
+        }else{nextConnect=0;message("正在连接","检查蓝牙和音频路由","arrow.triangle.2.circlepath")}
+    }
+    func reconnect(){
+        if phase != .idle {abort("手动重连")}
+        closeLink("manual");paused=false
+        route=nil;nextConnect=elapsed+1
+        message("正在连接","重新检查蓝牙串口","arrow.triangle.2.circlepath")
+    }
+    func terminate(){
+        leaving=true
+        if phase != .idle {abort("退出")}
+        closeLink("quit");stopFeed()
+        lease.restore();logEvent("terminated")
+    }
+    func prepare(){
+        guard !paused,!suspended,!leaving,serial==nil,elapsed>=nextConnect else{return}
+        nextConnect=elapsed+2
+        guard authorized() else{lease.restore();message("需授权","请检查蓝牙和系统控制权限","lock");return}
+        virtual=CheckVirtual()
+        guard virtual != 0 else{lease.restore();message("缺少驱动","未找到 Mini2 Lab Input","exclamationmark.triangle");return}
+        guard let r=Route(),r.ok else{
+            lease.restore();route=nil;message("等待 DJI","请连接 Mini 2 并设为默认输入","mic.slash");return
+        }
+        if r.state()["in.runningSomewhere"] != "0" {
+            message("输入占用","请先关闭使用 DJI 原生收音的应用","pause.circle");return
+        }
+        if lease.targetsDJI(r) {
+            if lease.changed {
+                lease.restore();paused=true;message("已暂停","检测到手动切回 DJI 输出","pause.circle");return
+            }
+            guard lease.acquire(r) else{message("输出占用","请手动选择其他声音输出","speaker.wave.2");return}
+            nextConnect=elapsed+4.6
+            message("切换输出","暂用 Mac 扬声器，暂停或退出恢复","speaker.wave.2",3.5)
+            return
+        }
+        route=r
+        filter=PulseFilter()
+        message("正在连接","正在验证 Mini 2 状态","antenna.radiowaves.left.and.right")
+        let s=Serial(r,ready:{[weak self] in
+            guard let s=self,!s.paused,!s.leaving else{return}
+            s.connected=true;s.blockedUntil=elapsed+0.8;s.lastPulse=elapsed
+            if s.latch.locked {s.showLock(3)}
+            else {s.message("就绪","点击输入框，按一下开始","waveform",2)}
+        },end:{[weak self] reason in
+            guard let s=self else{return}
+            s.connected=false;s.serial=nil
+            if s.phase != .idle {s.abort("蓝牙已断开",stopKey:false)}
+            if !s.paused && !s.leaving && !s.suspended {
+                s.nextConnect=elapsed+(reason=="manual" ? 1:5)
+                s.message("等待重连","请检查发射器与蓝牙连接","antenna.radiowaves.left.and.right.slash")
+            }
+        })
+        s.statusSink={ [weak self] flag,t in self?.report(flag,t) }
+        serial=s;s.start()
+    }
+    func reset(){
+        activeTarget=nil;confirm=nil;phase = .idle;blockedUntil=elapsed+2.5;updateMenu()
+        if let x=utility {ProcessInfo.processInfo.endActivity(x);utility=nil}
+    }
+    func showLock(_ duration:Double){
+        message("已锁定","请点菜单栏「已锁定」→「恢复使用」","lock.fill",duration,.systemOrange)
+    }
+    func resumeAfterCancellation(){
+        guard phase == .idle,latch.locked else{return}
+        guard latch.resume(idle:virtual != 0 && HAL.consumer(virtual) == .idle) else{
+            message("已锁定","请先结束听写，再点「恢复使用」","lock.fill",3,.systemOrange);return
+        }
+        filter=PulseFilter();blockedUntil=elapsed+1
+        logEvent("unlocked")
+        info="";noticeUntil=0;updateMenu()
+        if paused {toggle()}
+        else if connected {message("就绪","点击输入框，按一下开始","waveform",1.8)}
+        else {message("正在连接","正在连接麦克风","arrow.triangle.2.circlepath")}
+    }
+    func abort(_ reason:String,stopKey:Bool=true){
+        guard phase != .idle else{return}
+        let was=phase
+        latch.trip()
+        phase = .idle
+        stopFeed()
+        var needsStop=false
+        if (was == .recording || was == .opening) && virtual != 0 && HAL.consumer(virtual) == .weType {
+            needsStop = !(stopKey && activeTarget?.press(.stop,expires:elapsed+0.24)==true)
+        }
+        logEvent("cancel",["reason":reason,"stage":was.rawValue])
+        reset()
+        logEvent("locked")
+        if needsStop {message("已锁定","未回车，请先手动结束听写","lock.fill",4,.systemOrange)}
+        else {showLock(4)}
+    }
+    func measure(){
+        let m=LabSnapshot()
+        total+=Int(m.ok);errors+=Int(m.invalid+m.submitErrors)
+        lastMeter=elapsed
+        if m.ok>0 {lastAudio=elapsed}
+    }
+    func stopFeed(){
+        guard pcm else{return}
+        LabStop();pcm=false;measure()
+        logEvent("pcm_off",["frames":total,"errors":errors])
+    }
+    func valid()->Bool{
+        guard connected,let r=route,r.ok,serial?.faults==faults,
+              elapsed-lastPulse<0.85,!paused,!suspended,!leaving,
+              r.state()["in.runningSomewhere"]=="0",activeTarget?.matches()==true else{return false}
+        return true
+    }
+    func report(_ b:UInt8,_ t:Double){
+        let previous=lastPulse;lastPulse=t
+        guard connected,!paused,!leaving,!suspended else{return}
+        if phase != .idle && (t-previous>=0.85 || elapsed-t>0.4) {abort("状态延迟");return}
+        guard filter.receive(b,t,now:elapsed),!display.tracking else{return}
+        guard !latch.locked else{logEvent("blocked_locked");showLock(3);return}
+        guard t>=blockedUntil else{return}
+        logEvent("short_press",["stage":phase.rawValue])
+        switch phase {
+        case .idle:
+            guard authorized(),route?.ok==true,virtual != 0 else {
+                message("设备未就绪","请检查蓝牙和系统权限","mic.slash",3,.systemOrange);return
+            }
+            guard HAL.consumer(virtual) == .idle else{
+                logEvent("rejected",["guard":"mic_busy"])
+                message("麦克风被占用","请先结束已有的语音输入","mic.slash",3,.systemOrange);return
+            }
+            guard let bound=Target(benchOnly:benchOnly) else{
+                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier=="com.tencent.xinWeChat" {
+                    message("请先点击输入框","鼠标留在微信输入区，再按一下","cursorarrow.click",3.2,.systemOrange);return
+                }
+                message("未启动","请点一下普通输入框再试","exclamationmark.circle",2.6,.systemOrange);return
+            }
+            faults=serial?.faults ?? -1
+            activeTarget=bound;confirm=bound.manualOnly ? nil:Confirmation(base:bound.original)
+            phase = .opening;entered=elapsed;total=0;errors=0
+            utility=ProcessInfo.processInfo.beginActivity(options:.userInitiatedAllowingIdleSystemSleep,reason:"用户主动语音输入")
+            guard valid(),bound.press(.start,expected:bound.original,expires:t+0.37) else{abort("输入框或快捷键不可用",stopKey:false);return}
+            logEvent("start_key");message("正在准备","请稍等","mic", -1)
+        case .recording:
+            guard valid(),HAL.consumer(virtual) == .weType,elapsed-lastAudio<0.7 else{abort("焦点或收音变化");return}
+            stopFeed()
+            guard total>30,errors==0,activeTarget?.press(.stop,expires:t+0.37)==true else{abort("未完成收音");return}
+            logEvent("stop_key")
+            phase = .settling;entered=elapsed
+            message("正在转写",activeTarget?.manualOnly==true ? "请等文字出来，微信手动发送":"先别按，等文字出来","ellipsis.bubble",-1)
+        case .ready:
+            guard activeTarget?.manualOnly==false, t>=visibleAt,valid(),let dst=activeTarget,revision==dst.revision,let current=dst.snapshot(),
+                  confirm?.consume(current,stamp:t,now:elapsed,idle:HAL.consumer(virtual) == .idle,focus:dst.matches())==true,
+                  dst.revision==revision,serial?.faults==faults,
+                  dst.press(.confirm,expected:current,expires:t+0.38) else{abort("内容变化或确认过早");return}
+            logEvent("return_key");reset()
+            message("已按回车","本次输入完成","checkmark.circle",1.6)
+        case .settling where activeTarget?.manualOnly==true: return
+        case .opening,.settling:abort("确认过早")
+        }
+    }
+    func tick(){
+        if leaving{return}
+        serial?.tick()
+        if paused || suspended{return}
+        if serial==nil {prepare();return}
+        if elapsed>=nextMonitor {
+            nextMonitor=elapsed+0.8
+            if !authorized(){closeLink("permission");lease.restore();return}
+            if let r=route,lease.targetsDJI(r) {toggle();return}
+            if route?.state()["in.runningSomewhere"] != "0" {closeLink("input_active");return}
+        }
+        guard phase != .idle else{idleStatus();return}
+        if elapsed<nextPoll {return};nextPoll=elapsed+0.085
+        guard valid(),let dst=activeTarget else {abort("焦点或连接变化");return}
+        let reader=HAL.consumer(virtual),age=elapsed-entered
+        switch phase {
+        case .opening:
+            if reader == .weType {
+                guard CheckVirtual()==virtual,LabStart(virtual)==1 else{abort("虚拟设备不可用");return}
+                pcm=true;lastMeter=elapsed;lastAudio=elapsed
+                phase = .recording;entered=elapsed
+                logEvent("pcm_on",["WeType":true])
+                message("请说话",dst.manualOnly ? "再按一下停止，微信请手动发送":"说完按一下停止","waveform.circle.fill",-1,.systemRed)
+            }else if reader == .other || age>4.5 {abort("请检查输入法麦克风设置")}
+        case .recording:
+            if reader != .weType || age>120 {abort("收音已结束或超时");return}
+            if elapsed-lastMeter>0.24 {measure()}
+            if errors>0 || elapsed-lastAudio>0.85 {abort("音频异常")}
+        case .settling:
+            if age>15 || reader == .other {abort("未取得稳定转写");return}
+            if dst.manualOnly {
+                if reader == .idle && age>=0.45 {
+                    logEvent("manual_finish");reset()
+                    message("已停止","请在微信核对文字，手动发送","checkmark.circle",3)
+                }
+                return
+            }
+            guard let current=dst.snapshot() else {abort("输入框不可读取");return}
+            if confirm?.observe(current,at:elapsed,idle:reader == .idle)==true {
+                visibleAt=Double.infinity;revision=dst.revision;phase = .ready;entered=elapsed
+                logEvent("review")
+            }
+        case .ready:
+            guard age<20,reader == .idle,revision==dst.revision,dst.snapshot()==confirm?.candidate else{
+                abort("文字、光标变化或超时");return
+            }
+            if age>=1.10 && !visibleAt.isFinite {
+                visibleAt=elapsed;logEvent("can_return")
+                message("确认文字","文字正确就再按一下回车","return",-1)
+            }
+        case .idle:break
+        }
+    }
+}

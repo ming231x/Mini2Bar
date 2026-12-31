@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleExecutable</key><string>DictationInput</string>
+    <key>CFBundleIdentifier</key><string>io.github.ming231x.mini2lab.input</string>
+    <key>CFBundleName</key><string>Mini2 Lab Input</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleShortVersionString</key><string>2.1.2</string>
+    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>7742AE6B-CEF5-42A3-9B14-40AB58CC655B</key><string>CreateDictationInput</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array><string>7742AE6B-CEF5-42A3-9B14-40AB58CC655B</string></array>
+    </dict>
+</dict>
+</plist>
