@@ -6,7 +6,8 @@ var events=[String]()
 var keys=[Action]()
 func logEvent(_ kind:String,_ info:[String:Any]=[:]){events.append(kind)}
 func authorized()->Bool{true}
-func CheckVirtual()->UInt32{1}
+var virtualID:UInt32=1
+func CheckVirtual()->UInt32{virtualID}
 func LabStart(_ device:UInt32)->Int{1}
 func LabStop(){}
 func LabSnapshot()->(ok:Int,invalid:Int,submitErrors:Int){(55,0,0)}
@@ -15,7 +16,8 @@ enum HAL {static var reader=Consumer.idle;static func consumer(_ d:UInt32)->Cons
 class Route {init?(){};var ok=true;func state()->[String:String]{["in.runningSomewhere":"0"]}}
 class OutputLease {
     var changed=false
-    func targetsDJI(_ r:Route)->Bool{!changed}
+    var switched=false
+    func targetsDJI(_ r:Route)->Bool{!changed || switched}
     func acquire(_ r:Route)->Bool{changed=true;return true}
     func restore(){changed=false}
 }
@@ -115,3 +117,31 @@ hit(75)
 check(ctl.phase == .idle && keys.last == .stop && keys.filter{$0 == .confirm}.count==1,"extra press in WeChat cooldown never sends")
 capture(78);ctl.activeTarget!.valid=false;tick(78.8)
 check(!ctl.pcm && ctl.latch.locked && keys.last == .start,"interrupted manual session drops audio without a keystroke")
+
+
+// The original controller cached the HAL ID and could send Fn+Space after
+// the matching device disappeared. Change IDs without a Bluetooth disconnect.
+HAL.reader = .idle;ctl.display.resume?();Target.chat=false
+tick(82)
+let keysBeforeReload=keys.count
+virtualID=2
+hit(82.2)
+check(ctl.phase == .idle && keys.count==keysBeforeReload,"a changed virtual device blocks the start key")
+tick(83.3)
+check(!ctl.connected && !ctl.lease.changed,"driver replacement releases the link and audio routes")
+tick(90);tick(96)
+check(ctl.connected && ctl.virtual==2,"reconnect picks up the new device")
+ready(98)
+virtualID=3
+hit(102.7)
+check(ctl.latch.locked && keys.last == .stop,"an obsolete device cannot authorize Return")
+tick(103.6);tick(110);tick(116)
+ctl.display.resume?()
+ready(119);hit(123.8)
+let afterSend=keys.count
+ctl.serial!.onReady()
+hit(125.1)
+check(keys.count==afterSend && ctl.phase == .idle,"ready callback never shortens post-Return protection")
+ctl.lease.switched=true
+hit(127)
+check(keys.count==afterSend && ctl.paused,"manual switch to DJI output pauses before another start")

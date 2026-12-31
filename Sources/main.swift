@@ -36,13 +36,29 @@ final class Grant:NSObject,CBCentralManagerDelegate {
 }
 let grant=Grant()
 func requestPermissions(){grant.request()}
-if args.contains("--authorize") || args.contains("--check"){
-    if args.contains("--authorize"){requestPermissions()}
+// A probe must never fall through to permission prompts or the resident app.
+if args.contains("--check") {
+    let driver=CheckVirtual() != 0
+    let bt=CBManager.authorization
+    let ax=AXIsProcessTrusted(),post=CGPreflightPostEventAccess()
+    let perm=bt == .allowedAlways && ax && post
+    let route=Route()
+    let inputOK=route?.ok==true
+    let idle=route?.state()["in.runningSomewhere"]=="0"
+    let clear=route.map { !OutputLease().targetsDJI($0) } ?? false
+    let fields:[String:Any]=["bt":bt.rawValue,"ax":ax,"post":post,"driver":driver,
+        "djiInput":inputOK,"inputIdle":idle,"outputClear":clear]
+    let data=try JSONSerialization.data(withJSONObject:fields,options:.sortedKeys)
+    print(String(decoding:data,as:UTF8.self))
+    exit(!perm ? 2 : !driver ? 3 : !(inputOK && idle && clear) ? 4 : 0)
+}
+if args.contains("--authorize"){
+    requestPermissions()
     var prev=""
     let poll=Timer(timeInterval:0.5,repeats:true){_ in
         let status="\(CBManager.authorization.rawValue) \(AXIsProcessTrusted()) \(CGPreflightPostEventAccess())"
         if prev != status {logEvent("permission",["bt":CBManager.authorization.rawValue,"ax":AXIsProcessTrusted(),"post":CGPreflightPostEventAccess(),"driver":CheckVirtual() != 0]);prev=status}
-        if authorized() || elapsed>150 || args.contains("--check"){exit(authorized() ? 0:2)}
+        if authorized() || elapsed>150{exit(authorized() ? 0:2)}
     }
     RunLoop.main.add(poll,forMode:.common);app.run();exit(0)
 }

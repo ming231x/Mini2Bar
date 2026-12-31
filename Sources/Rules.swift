@@ -70,25 +70,30 @@ struct SafetyLatch {
     }
 }
 
-// A WeChat click can start one session. A fresh press alone never re-arms it.
+func isWeChatBundle(_ id:String)->Bool {
+    id.caseInsensitiveCompare("com.tencent.xinWeChat") == .orderedSame
+}
+
 struct ChatPanel {
     let number:UInt32
     let bounds:CGRect
     static func match(_ list:[ChatPanel],focus:CGRect?)->ChatPanel? {
         let viable=list.filter { $0.bounds.width>=410 && $0.bounds.height>=320 }
-        if let focus,focus.width>=410,focus.height>=320 {
+        if let focus {
+            guard focus.width>=410,focus.height>=320 else{return nil}
             let matches=viable.filter {
                 abs($0.bounds.midX-focus.midX)<12 && abs($0.bounds.midY-focus.midY)<28 &&
                 abs($0.bounds.width-focus.width)<24 && abs($0.bounds.height-focus.height)<56
             }
-            if matches.count==1 {return matches[0]}
+            // A contradictory focus is different from absent AX geometry.
+            return matches.count==1 ? matches[0]:nil
         }
-        // Some window managers report logical vs physical bounds. Do not guess
-        // between multiple full windows if AX has no unique geometric match.
+        // Only fall back to a unique large window if geometry was unavailable.
         return viable.count==1 ? viable.first:nil
     }
 }
 
+// A WeChat click can start one session. A fresh press alone never re-arms it.
 struct ComposerClick {
     private(set) var previous:UInt32?
     mutating func claim(serial:UInt32,age:Double,window:CGRect,pointer:CGPoint)->Bool {

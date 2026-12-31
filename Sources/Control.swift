@@ -9,7 +9,7 @@ final class Control {
     var serial:Serial?
     var virtual:UInt32=0
     var paused=false, leaving=false, connected=false, suspended=false
-    var nextConnect=0.0, waitUntil=0.0, lastPulse=0.0, lastRetry=0.0, nextMonitor=0.0, nextPoll=0.0, blockedUntil=0.0
+    var nextConnect=0.0, lastPulse=0.0, nextMonitor=0.0, nextPoll=0.0, blockedUntil=0.0
     var activeTarget:Target?
     var phase:Phase = .idle
     var confirm:Confirmation?
@@ -116,7 +116,7 @@ final class Control {
         message("正在连接","正在验证 Mini 2 状态","antenna.radiowaves.left.and.right")
         let s=Serial(r,ready:{[weak self] in
             guard let s=self,!s.paused,!s.leaving else{return}
-            s.connected=true;s.blockedUntil=elapsed+0.8;s.lastPulse=elapsed
+            s.connected=true;s.blockedUntil=max(s.blockedUntil,elapsed+0.8);s.lastPulse=elapsed
             if s.latch.locked {s.showLock(3)}
             else {s.message("就绪","点击输入框，按一下开始","waveform",2)}
         },end:{[weak self] reason in
@@ -140,7 +140,7 @@ final class Control {
     }
     func resumeAfterCancellation(){
         guard phase == .idle,latch.locked else{return}
-        guard latch.resume(idle:virtual != 0 && HAL.consumer(virtual) == .idle) else{
+        guard latch.resume(idle:virtual != 0 && CheckVirtual()==virtual && HAL.consumer(virtual) == .idle) else{
             message("已锁定","请先结束听写，再点「恢复使用」","lock.fill",3,.systemOrange);return
         }
         filter=PulseFilter();blockedUntil=elapsed+1
@@ -157,7 +157,7 @@ final class Control {
         phase = .idle
         stopFeed()
         var needsStop=false
-        if (was == .recording || was == .opening) && virtual != 0 && HAL.consumer(virtual) == .weType {
+        if (was == .recording || was == .opening) && virtual != 0 && CheckVirtual()==virtual && HAL.consumer(virtual) == .weType {
             needsStop = !(stopKey && activeTarget?.press(.stop,expires:elapsed+0.24)==true)
         }
         logEvent("cancel",["reason":reason,"stage":was.rawValue])
@@ -177,6 +177,21 @@ final class Control {
         LabStop();pcm=false;measure()
         logEvent("pcm_off",["frames":total,"errors":errors])
     }
+    // Revalidate before acting on a pulse, even between periodic checks.
+    // A HAL restart can replace a device while the Bluetooth link stays up.
+    func verifyLink()->Bool {
+        guard authorized(),virtual != 0,CheckVirtual()==virtual else {
+            closeLink("permission_or_driver");lease.restore();return false
+        }
+        guard let r=route,r.ok else {
+            closeLink("route_changed");lease.restore();return false
+        }
+        if lease.targetsDJI(r) {toggle();return false}
+        guard r.state()["in.runningSomewhere"] == "0" else {
+            closeLink("input_active");return false
+        }
+        return true
+    }
     func valid()->Bool{
         guard connected,let r=route,r.ok,serial?.faults==faults,
               elapsed-lastPulse<0.85,!paused,!suspended,!leaving,
@@ -189,7 +204,7 @@ final class Control {
         if phase != .idle && (t-previous>=0.85 || elapsed-t>0.4) {abort("状态延迟");return}
         guard filter.receive(b,t,now:elapsed),!display.tracking else{return}
         guard !latch.locked else{logEvent("blocked_locked");showLock(3);return}
-        guard t>=blockedUntil else{return}
+        guard t>=blockedUntil,verifyLink() else{return}
         logEvent("short_press",["stage":phase.rawValue])
         switch phase {
         case .idle:
@@ -201,7 +216,7 @@ final class Control {
                 message("麦克风被占用","请先结束已有的语音输入","mic.slash",3,.systemOrange);return
             }
             guard let bound=Target(benchOnly:benchOnly) else{
-                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier=="com.tencent.xinWeChat" {
+                if isWeChatBundle(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") {
                     message("请先点击输入框","鼠标留在微信输入区，再按一下","cursorarrow.click",3.2,.systemOrange);return
                 }
                 message("未启动","请点一下普通输入框再试","exclamationmark.circle",2.6,.systemOrange);return
@@ -237,9 +252,7 @@ final class Control {
         if serial==nil {prepare();return}
         if elapsed>=nextMonitor {
             nextMonitor=elapsed+0.8
-            if !authorized(){closeLink("permission");lease.restore();return}
-            if let r=route,lease.targetsDJI(r) {toggle();return}
-            if route?.state()["in.runningSomewhere"] != "0" {closeLink("input_active");return}
+            guard verifyLink() else{return}
         }
         guard phase != .idle else{idleStatus();return}
         if elapsed<nextPoll {return};nextPoll=elapsed+0.085

@@ -69,14 +69,21 @@ final class OutputLease {
         var v=id
         return AudioObjectSetPropertyData(systemObject,&prop,0,nil,4,&v)==noErr
     }
+    // Query device capabilities, independent of model and UI language.
+    static func builtInOutputs()->[UInt32] {
+        HAL.items(systemObject,kAudioHardwarePropertyDevices).filter { id in
+            let out = kAudioObjectPropertyScopeOutput
+            return number(id,kAudioDevicePropertyTransportType)==kAudioDeviceTransportTypeBuiltIn &&
+                number(id,kAudioDevicePropertyDeviceIsAlive)==1 &&
+                number(id,kAudioDevicePropertyDeviceCanBeDefaultDevice,out)==1 &&
+                !HAL.items(id,kAudioDevicePropertyStreams,out).isEmpty
+        }
+    }
     func acquire(_ r:Route)->Bool {
         guard r.ok else{return false}
         if !targetsDJI(r){return true}
         if changed {return false}
-        let choices=HAL.items(systemObject,kAudioHardwarePropertyDevices).filter{
-            number($0,kAudioDevicePropertyTransportType)==kAudioDeviceTransportTypeBuiltIn &&
-            ["MacBook Pro扬声器","MacBook Pro Speakers"].contains(deviceName($0) ?? "")
-        }
+        let choices=Self.builtInOutputs()
         guard choices.count==1 else{return false}
         name=r.name;speaker=choices[0]
         for scope in scopes {

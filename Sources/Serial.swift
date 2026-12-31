@@ -11,6 +11,10 @@ final class Serial:NSObject,CBCentralManagerDelegate,IOBluetoothRFCOMMChannelDel
     private var deadline=Double.infinity, lastReport=0.0
     private var closing=false, done=false, opened=false, queried=false, began=false, shown=false
     private let lock=NSLock()
+    private var receiving=true
+    private func endReception() {
+        lock.lock();receiving=false;lock.unlock()
+    }
     private var last:UInt8?
     private var index=0, high=0, rising=0
     private var result=""
@@ -82,6 +86,8 @@ final class Serial:NSObject,CBCentralManagerDelegate,IOBluetoothRFCOMMChannelDel
     func rfcommChannelData(_ port:IOBluetoothRFCOMMChannel!, data ptr:UnsafeMutableRawPointer!,length:Int) {
         guard let ptr,length>0,length<=65536 else {return}
         lock.lock();defer{lock.unlock()}
+        // A late delegate callback must not decode into a later session.
+        guard receiving else{return}
         // Process in place. Dispatch only the verified 0/1 status and time.
         let t=elapsed
         decoder.consume(UnsafeRawBufferPointer(start:ptr,count:length)) { [weak self] flag in
@@ -90,6 +96,8 @@ final class Serial:NSObject,CBCentralManagerDelegate,IOBluetoothRFCOMMChannelDel
     }
     private func report(_ flag:UInt8,_ time:Double) {
         if closing || done {return}
+        lock.lock();let live=receiving;lock.unlock()
+        guard live else{return}
         index+=1
         let gap=time-lastReport
         if flag==1 {high+=1}
@@ -104,6 +112,7 @@ final class Serial:NSObject,CBCentralManagerDelegate,IOBluetoothRFCOMMChannelDel
         }
     }
     func rfcommChannelClosed(_ port:IOBluetoothRFCOMMChannel!) {
+        endReception()
         DispatchQueue.main.async { [self] in
             if !closing {result="channel_closed_early"}
             complete("closed_callback")
@@ -119,7 +128,7 @@ final class Serial:NSObject,CBCentralManagerDelegate,IOBluetoothRFCOMMChannelDel
     }
     func stop(_ why:String) {
         if done || closing {return}
-        result=why;closing=true
+        result=why;closing=true;endReception()
         guard let p=channel else {complete("no_channel");return}
         deadline=elapsed+6
         let rc=p.close()

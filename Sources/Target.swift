@@ -55,7 +55,7 @@ final class Target {
     let field:AXUIElement
     let original:TextState
     private var composer:ChatWindow?
-    var manualOnly:Bool {bundle==chatBundle}
+    var manualOnly:Bool {isWeChatBundle(bundle)}
     static var wechatOnly:Bool {CommandLine.arguments.contains("--wechat-only")}
     let bundle:String
     let windowTitle:String?
@@ -67,14 +67,14 @@ final class Target {
     static let blocked=["com.apple.terminal","com.googlecode.iterm2","com.mitchellh.ghostty","dev.warp.warp-stable","org.alacritty","net.kovidgoyal.kitty","com.apple.keychainaccess","com.apple.passwords","com.apple.systempreferences","com.apple.loginwindow","com.apple.securityagent"]
     init?(benchOnly:Bool){
         guard !IsSecureEventInputEnabled(),let front=NSWorkspace.shared.frontmostApplication,
-              let bid=front.bundleIdentifier,!Self.wechatOnly || bid==chatBundle,front.processIdentifier != getpid(),front.activationPolicy == .regular,
+              let bid=front.bundleIdentifier,!Self.wechatOnly || isWeChatBundle(bid),front.processIdentifier != getpid(),front.activationPolicy == .regular,
               !Self.blocked.contains(bid.lowercased()),!benchOnly || Self.benches.contains(bid) else{
             logEvent("rejected",["guard":"application"]);return nil
         }
         bundle=bid;pid=front.processIdentifier
         app=AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app,0.12)
-        if bid==chatBundle {
+        if isWeChatBundle(bid) {
             // No chat title, text or history. Never construct a Return-capable target here.
             window=app;field=app;windowTitle=nil;document=nil
             original=TextState(value:"",caret:0,selection:0,marked:false)
@@ -164,7 +164,7 @@ private func writable(_ element:AXUIElement,_ name:String)->Bool {
 }
 
 // Only use the focused edit control itself. Never enumerate chats or messages.
-private let chatBundle="com.tencent.xinWeChat"
+
 private func inspectChat(_ a:AXUIElement) -> [String:Any] {
     let f=child(a,"AXFocusedUIElement")
     var data:[String:Any]=["window":child(a,"AXFocusedWindow") != nil,"field":f != nil]

@@ -62,3 +62,7 @@ verify(ChatPanel.match([mini,large],focus:nil)?.number==2,"unique large window i
 verify(ChatPanel.match([mini,another,large],focus:frame)?.number==2,"focused window wins among large windows")
 verify(ChatPanel.match([mini,another,large],focus:nil)==nil,"ambiguous window does not start")
 verify(ChatPanel.match([mini],focus:nil)==nil,"no full-size window")
+verify(ChatPanel.match([mini,large],focus:mini.bounds)==nil,"do not substitute a chat for a focused auxiliary panel")
+verify(ChatPanel.match([large],focus:another.bounds)==nil,"known focus mismatch is not missing geometry")
+verify(isWeChatBundle("com.tencent.xinwechat") && isWeChatBundle("com.tencent.xinWeChat"),"bundle case never enables Return for WeChat")
+verify(!isWeChatBundle("com.tencent.xinWeChat.widget"),"only the exact chat identifier uses compatibility mode")
