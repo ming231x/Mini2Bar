@@ -30,6 +30,9 @@ class Serial {
     func tick(){}
 }
 class Indicator {
+    var mode=DictationMode.review // legacy cases first
+    var modeChanged:(()->Void)?
+    func select(_ m:DictationMode){opened?();mode=m;modeChanged?()}
     var flip:(()->Void)?,resume:(()->Void)?,opened:(()->Void)?,retry:(()->Void)?
     var tracking=false, text="", detail="", flash=0.0, flashes=[String]()
     func update(paused:Bool,locked:Bool,leased:Bool){}
@@ -40,7 +43,11 @@ class Indicator {
 }
 enum Action{case start,stop,confirm}
 class Target {
-    static var leftClicks:UInt32=1
+    static var leftClicks:UInt32=1, keyDowns:UInt32=0
+    let mode:DictationMode
+    var invalid=false
+    var nextText=TextState(value:"x",caret:1,selection:0,marked:false)
+    static var snapshots=0
     static var chat=false
     private static var composerClick=ComposerClick()
     private static var clickedAt = -Double.infinity
@@ -52,7 +59,9 @@ class Target {
     static var created=0
     var revision=0,valid=true
     let original=TextState(value:"",caret:0,selection:0,marked:false)
-    init?(benchOnly:Bool){
+    func forgetBaseline(){}
+    init?(benchOnly:Bool,mode:DictationMode){
+        self.mode=mode
         // Exercise the production one-click-per-session guard with synthetic
         // window coordinates. No message contents or delivery state are used.
         if manualOnly {
@@ -61,10 +70,11 @@ class Target {
         }
         Self.created+=1
     }
-    func matches()->Bool{valid}
-    func snapshot()->TextState?{TextState(value:"x",caret:1,selection:0,marked:false)}
+    func matches()->Bool{valid && !invalid}
+    func snapshot()->TextState?{Self.snapshots+=1;return nextText}
     func press(_ a:Action,expected:TextState?=nil,expires:Double)->Bool{
         guard valid,elapsed<=expires else{return false}
+        if a == .start && expected != original && expected != nextText {return false}
         keys.append(a);return true
     }
 }
@@ -262,3 +272,138 @@ check(ctl.latch.locked && !ctl.pcm,"serial error takes priority over quiet expir
 HAL.reader = .idle;ctl.display.resume?()
 ready(940);ctl.activeTarget!.valid=false;tick(963.2)
 check(ctl.latch.locked && keys.last == .stop,"focus loss still protects an expired Return session")
+
+// The real controller with synthetic time, buttons, fields and a simulated HAL.
+// No device, system key posting, network or live recognition in these cases.
+HAL.reader = .idle;ctl.display.resume?()
+ctl.display.select(.continuous)
+let firstSegment=keys.count
+let firstFlash=ctl.display.flashes.count
+let firstCreated=Target.created
+let firstSnapshot=Target.snapshots
+Target.chat=true
+Target.clickComposer()
+func endSegment(_ t:Double){
+    hit(t)
+    check(ctl.phase == .settling && !ctl.pcm && ctl.confirm==nil && keys.last == .stop,"segment stops audio without arming Return")
+    HAL.reader = .idle
+    tick(t+1.02)
+    check(ctl.phase == .idle && ctl.display.text=="可继续" && ctl.display.flash==0,"silent continuation once input and debounce are clear")
+}
+capture(970)
+let chatBinding=ctl.activeTarget!
+endSegment(971.2)
+hit(972.4)
+check(ctl.activeTarget === chatBinding && ctl.phase == .opening && !ctl.pcm && keys.last == .start,"third press with no click reuses WeChat binding and starts only")
+HAL.reader = .weType;tick(972.6);tick(973.01)
+endSegment(973.6)
+check(Array(keys.dropFirst(firstSegment)) == [.start,.stop,.start,.stop] && Target.created==firstCreated+1,"four presses, one click, two segments, no Return")
+check(ctl.display.flashes.count==firstFlash && Target.snapshots==firstSnapshot,"continuous WeChat needs no popup and no transcript reads")
+capture(1030);endSegment(1031.2)
+check(Target.created==firstCreated+1,"original click age does not expire an unchanged binding")
+let silentAfterChat=keys.count
+Target.keyDowns+=1
+hit(1034)
+check(keys.count==silentAfterChat && ctl.phase == .idle && !ctl.latch.locked,"possible keyboard chat switch drops continuation")
+Target.clickComposer()
+capture(1036)
+let otherChat=ctl.activeTarget!
+endSegment(1037.2)
+otherChat.valid=false
+let prevCount=keys.count
+hit(1040);hit(1042)
+check(keys.count==prevCount && ctl.phase == .idle,"window identity mismatch cannot start or retarget")
+Target.clickComposer()
+capture(1045);endSegment(1046.2)
+let beforeFault=keys.count
+ctl.serial!.faults+=1
+hit(1049)
+check(keys.count==beforeFault,"a serial fault between segments invalidates the binding")
+Target.clickComposer()
+capture(1051);endSegment(1052.2)
+let afterMenu=keys.count
+ctl.display.opened?()
+hit(1055)
+check(keys.count==afterMenu,"opening menu discards the previous chat")
+Target.clickComposer()
+capture(1057)
+hit(1058.2)
+hit(1058.5);hit(1059.6)
+check(ctl.phase == .settling && keys.last == .stop && !ctl.pcm,"double taps and presses while previous input remains open are ignored")
+HAL.reader = .idle;tick(1061);tick(1063)
+check(ctl.phase == .idle && keys.last == .stop && !ctl.latch.locked,"early presses never queue a delayed start")
+capture(1065);hit(1066.2)
+tick(1067.21);HAL.reader = .idle;elapsed=1067.25;ctl.report(1,elapsed)
+check(ctl.phase == .opening && ctl.confirm==nil && keys.last == .start,"a fresh press can restart when HAL closed between timer ticks")
+HAL.reader = .weType;tick(1067.45);tick(1067.86);endSegment(1068.45)
+let beforeBusy=keys.count
+HAL.reader = .other;hit(1071);HAL.reader = .idle;hit(1073)
+check(keys.count==beforeBusy,"busy reader does not start and needs a fresh binding")
+Target.clickComposer()
+capture(1075);endSegment(1076.2)
+let beforeSleep=keys.count
+NSWorkspace.shared.notificationCenter.post(name:NSWorkspace.activeSpaceDidChangeNotification,object:nil)
+hit(1079)
+check(keys.count==beforeSleep,"space change clears the continuation")
+Target.clickComposer()
+capture(1081);endSegment(1082.2)
+let beforeDrop=keys.count
+ctl.serial!.stop("test")
+tick(1091);hit(1093)
+check(ctl.connected && keys.count==beforeDrop,"reconnect cannot revive the old click")
+
+Target.chat=false;Target.leftClicks+=1
+let beforePlain=keys.count
+capture(1096)
+let oldField=ctl.activeTarget!
+endSegment(1097.2)
+oldField.nextText=TextState(value:"第一段",caret:3,selection:0,marked:false)
+capture(1099)
+check(ctl.activeTarget === oldField && ctl.confirm == nil,"same plain field can continue with a fresh baseline")
+endSegment(1100.2)
+check(Array(keys.dropFirst(beforePlain)) == [.start,.stop,.start,.stop],"ordinary field also stays entirely manual")
+oldField.nextText=TextState(value:"第一段",caret:1,selection:1,marked:false)
+hit(1103)
+check(keys.count==beforePlain+4 && ctl.phase == .idle,"nonempty selection cannot be replaced by a restart")
+Target.leftClicks+=1
+capture(1105)
+let movedField=ctl.activeTarget!
+endSegment(1106.2)
+movedField.invalid=true
+let beforeMoved=keys.count
+hit(1109)
+check(keys.count==beforeMoved,"focus notification prevents a new segment in another editor")
+Target.leftClicks+=1
+capture(1111)
+ctl.activeTarget!.valid=false;tick(1111.9)
+check(ctl.latch.locked && !ctl.pcm && keys.last == .start,"continuous capture still fails closed during focus loss")
+HAL.reader = .idle;ctl.display.resume?()
+Target.leftClicks+=1
+capture(1114);endSegment(1115.2)
+let beforeSwitch=keys.count
+ctl.display.select(.review)
+hit(1118)
+check(ctl.phase == .idle && keys.count==beforeSwitch,"mode switch cannot send or reuse the last segment")
+Target.leftClicks+=1
+ready(1121)
+ctl.display.select(.continuous)
+hit(1127)
+check(ctl.latch.locked && ctl.confirm==nil && keys.last == .stop,"enabling continuous drops any pending legacy confirmation")
+check(!keys.dropFirst(firstSegment).contains(.confirm),"zero simulated Returns throughout continuous scenarios")
+
+HAL.reader = .idle;ctl.display.resume?()
+Target.chat=true;Target.clickComposer()
+let repetition=keys.count, binds=Target.created
+for round in 0..<10 {
+    let t=1130+Double(round)*3.0
+    capture(t)
+    endSegment(t+1.2)
+}
+check(Target.created==binds+1 && Array(keys.dropFirst(repetition))==Array(repeating:[Action.start,.stop],count:10).flatMap{$0},"one chat click survives ten segments with exactly twenty start/stop actions")
+ctl.display.flip?();ctl.display.flip?()
+tick(1161);tick(1167);hit(1169)
+check(ctl.connected && keys.count==repetition+20,"pause cannot retain a continuation")
+Target.clickComposer();hit(1171);hit(1172.1)
+HAL.reader = .weType;tick(1172.5)
+check(!ctl.pcm && ctl.latch.locked && ctl.phase == .idle,"stop during delayed opening prevents late audio delivery")
+check(!keys.dropFirst(firstSegment).contains(.confirm),"no Return in long-run or interrupted sessions")

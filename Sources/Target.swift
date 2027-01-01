@@ -53,11 +53,19 @@ final class Target {
     static var leftClicks:UInt32 {
         CGEventSource.counterForEventType(.combinedSessionState,eventType:.leftMouseDown)
     }
+    // Anonymous total only. No event tap, key codes, chat contents or input monitor.
+    static var keyDowns:UInt32 {
+        CGEventSource.counterForEventType(.combinedSessionState,eventType:.keyDown)
+    }
     let pid:pid_t
     let app:AXUIElement
     let window:AXUIElement
     let field:AXUIElement
-    let original:TextState
+    private(set) var original:TextState
+    let mode:DictationMode
+    func forgetBaseline(){
+        original=TextState(value:"",caret:0,selection:0,marked:false)
+    }
     private var composer:ChatWindow?
     var manualOnly:Bool {isWeChatBundle(bundle)}
     static var wechatOnly:Bool {CommandLine.arguments.contains("--wechat-only")}
@@ -69,7 +77,8 @@ final class Target {
     var observer:AXObserver?
     static let benches=["io.github.ming231x.Mini2BenchA","io.github.ming231x.Mini2BenchB"]
     static let blocked=["com.apple.terminal","com.googlecode.iterm2","com.mitchellh.ghostty","dev.warp.warp-stable","org.alacritty","net.kovidgoyal.kitty","com.apple.keychainaccess","com.apple.passwords","com.apple.systempreferences","com.apple.loginwindow","com.apple.securityagent"]
-    init?(benchOnly:Bool){
+    init?(benchOnly:Bool,mode:DictationMode){
+        self.mode=mode
         guard !IsSecureEventInputEnabled(),let front=NSWorkspace.shared.frontmostApplication,
               let bid=front.bundleIdentifier,!Self.wechatOnly || isWeChatBundle(bid),front.processIdentifier != getpid(),front.activationPolicy == .regular,
               !Self.blocked.contains(bid.lowercased()),!benchOnly || Self.benches.contains(bid) else{
@@ -132,7 +141,7 @@ final class Target {
         return s
     }
     func press(_ action:Action, expected:TextState?=nil,expires:Double)->Bool {
-        if action == .confirm && (manualOnly || Self.wechatOnly) {return false}
+        if action == .confirm && (!mode.allowsReturn(inChat:manualOnly) || Self.wechatOnly) {return false}
         guard AXIsProcessTrusted(),CGPreflightPostEventAccess(),matches(),let src=CGEventSource(stateID:.privateState) else{return false}
         var keys=[CGEvent]()
         func add(_ key:CGKeyCode, _ down:Bool,_ flags:CGEventFlags=[],_ modifier:Bool=false) {

@@ -47,7 +47,7 @@ if args.contains("--check") {
     let idle=route?.state()["in.runningSomewhere"]=="0"
     let clear=route.map { !OutputLease().targetsDJI($0) } ?? false
     let fields:[String:Any]=["bt":bt.rawValue,"ax":ax,"post":post,"driver":driver,
-        "djiInput":inputOK,"inputIdle":idle,"outputClear":clear]
+        "mode":DictationMode.load().rawValue,"djiInput":inputOK,"inputIdle":idle,"outputClear":clear]
     let data=try JSONSerialization.data(withJSONObject:fields,options:.sortedKeys)
     print(String(decoding:data,as:UTF8.self))
     exit(!perm ? 2 : !driver ? 3 : !(inputOK && idle && clear) ? 4 : 0)
@@ -69,7 +69,7 @@ final class Agent:NSObject,NSApplicationDelegate {
     var loop:Timer?
     func applicationDidFinishLaunching(_ notification:Notification){
         let c=Control();control=c
-        logEvent("launch",["bench":c.benchOnly])
+        logEvent("launch",["bench":c.benchOnly,"mode":c.display.mode.rawValue])
         let t=Timer(timeInterval:0.05,repeats:true){_ in c.tick()}
         loop=t;RunLoop.main.add(t,forMode:.common)
         if !authorized(){requestPermissions()}

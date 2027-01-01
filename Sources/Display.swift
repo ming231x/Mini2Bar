@@ -6,6 +6,10 @@ final class Indicator:NSObject,NSMenuDelegate {
     private let route=NSMenuItem(title:"",action:nil,keyEquivalent:"")
     private let toggle=NSMenuItem(title:"暂停监听",action:#selector(onToggle),keyEquivalent:"")
     private let unlock=NSMenuItem(title:"恢复使用",action:#selector(onResume),keyEquivalent:"")
+    private let continuousItem=NSMenuItem(title:"连续听写（手动发送）",action:#selector(selectMode(_:)),keyEquivalent:"")
+    private let reviewItem=NSMenuItem(title:"普通输入框第三按回车",action:#selector(selectMode(_:)),keyEquivalent:"")
+    private(set) var mode=DictationMode.load()
+    var modeChanged:(()->Void)?
     var tracking=false
     var flip:(()->Void)?,resume:(()->Void)?,retry:(()->Void)?,opened:(()->Void)?
     private let panel=NSPanel(contentRect:NSMakeRect(0,0,344,74),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -29,13 +33,20 @@ final class Indicator:NSObject,NSMenuDelegate {
         menu.addItem(label)
         for it in [state,route] {it.isEnabled=false;menu.addItem(it)}
         menu.addItem(.separator())
+        let modes=NSMenu()
+        let modeRow=NSMenuItem(title:"听写模式",action:nil,keyEquivalent:"")
+        modeRow.image=NSImage(systemSymbolName:"waveform",accessibilityDescription:nil)
+        menu.addItem(modeRow);modeRow.submenu=modes
+        for it in [continuousItem,reviewItem] {it.target=self;modes.addItem(it)}
+        modes.addItem(.separator())
+        line("微信聊天始终手动发送",in:modes)
+        showMode()
         for it in [unlock,toggle] {it.target=self;menu.addItem(it)}
         unlock.image=NSImage(systemSymbolName:"lock.open",accessibilityDescription:nil)
         let more=NSMenuItem(title:"更多",action:nil,keyEquivalent:"")
         more.image=NSImage(systemSymbolName:"ellipsis.circle",accessibilityDescription:nil)
         let submenu=NSMenu();submenu.autoenablesItems=false
         menu.addItem(more);more.submenu=submenu
-        line("微信聊天请按两次，手动发送",in:submenu)
         line("重新连接",#selector(onRetry),"arrow.clockwise",in:submenu)
         line("微信输入法设置…",#selector(settings),"slider.horizontal.3",in:submenu)
         line("检查授权…",#selector(request),"hand.raised",in:submenu)
@@ -84,6 +95,15 @@ final class Indicator:NSObject,NSMenuDelegate {
     }
     func menuWillOpen(_ menu:NSMenu){tracking=true;opened?()}
     func menuDidClose(_ menu:NSMenu){tracking=false}
+    private func showMode(){
+        continuousItem.state=mode == .continuous ? .on:.off
+        reviewItem.state=mode == .review ? .on:.off
+    }
+    @objc private func selectMode(_ sender:NSMenuItem){
+        let chosen:DictationMode = sender === reviewItem ? .review:.continuous
+        guard mode != chosen else{return}
+        mode=chosen;mode.save();showMode();modeChanged?()
+    }
     @objc private func onToggle(){flip?()}
     @objc private func onResume(){resume?()}
     @objc private func onRetry(){retry?()}

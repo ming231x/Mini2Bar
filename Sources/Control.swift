@@ -17,6 +17,29 @@ final class Control {
     var latch=SafetyLatch()
     // An abandoned review must never turn the next stale confirmation into a start.
     private var finishedAtClick:UInt32?
+    private var continuous:Bool {display.mode == .continuous}
+    // Re-use the original focus guards, never a fresh window selected by a stale pulse.
+    private var continuation:(target:Target,click:UInt32,keys:UInt32?)?
+    private func discardContinuation(){
+        guard let old=continuation else{return}
+        finishedAtClick=old.click
+        continuation=nil
+    }
+    private func checkContinuation(){
+        guard let old=continuation else{return}
+        if !continuous || old.target.invalid || old.click != Target.leftClicks ||
+           old.keys.map({$0 != Target.keyDowns}) == true ||
+           !connected || serial?.faults != faults || elapsed-lastPulse>=0.85 {
+            discardContinuation()
+        }
+    }
+    private func finishSegment(_ dst:Target){
+        // Called only after stop, with the original focus and an idle virtual input.
+        continuation=(dst,Target.leftClicks,dst.manualOnly ? Target.keyDowns:nil)
+        reset(cooldown:0)
+        logEvent("segment_finished")
+        showStandby()
+    }
     private var holdReason=""  // fixed UI string; cleared on recovery
     var faults=0, revision=0
     var pcm=false
@@ -30,8 +53,16 @@ final class Control {
         display.flip={ [weak self] in self?.toggle() }
         display.retry={ [weak self] in self?.reconnect() }
         display.resume={ [weak self] in self?.resumeAfterCancellation() }
+        display.modeChanged={ [weak self] in
+            guard let s=self else{return}
+            s.discardContinuation()
+            if s.phase != .idle {s.abort("听写模式已切换");return}
+            s.blockedUntil=max(s.blockedUntil,elapsed+1)
+            if s.connected {s.showStandby()}
+        }
         display.opened={ [weak self] in
             guard let s=self else{return}
+            s.discardContinuation()
             s.blockedUntil=max(s.blockedUntil,elapsed+1)
             if s.phase != .idle {s.abort("已打开菜单")}
             s.updateMenu()
@@ -40,6 +71,7 @@ final class Control {
         for event in [NSWorkspace.didActivateApplicationNotification,NSWorkspace.activeSpaceDidChangeNotification,NSWorkspace.willSleepNotification,NSWorkspace.didWakeNotification,NSWorkspace.sessionDidResignActiveNotification,NSWorkspace.sessionDidBecomeActiveNotification,NSWorkspace.screensDidSleepNotification,NSWorkspace.screensDidWakeNotification] {
             let token=center.addObserver(forName:event,object:nil,queue:.main){[weak self] n in
                 guard let s=self else{return}
+                s.discardContinuation()
                 s.blockedUntil=max(s.blockedUntil,elapsed+0.65)
                 if s.phase != .idle {s.abort("应用或桌面已切换",stopKey:false)}
                 if [NSWorkspace.willSleepNotification,NSWorkspace.screensDidSleepNotification,NSWorkspace.sessionDidResignActiveNotification].contains(n.name){
@@ -75,9 +107,14 @@ final class Control {
     // Silent menu updates also dismiss any previous, persistent session HUD.
     func showStandby(){
         if latch.locked {showLock(0);return}
-        message("就绪","点击输入框，按一下开始","waveform")
+        if continuation != nil {
+            message("可继续","等文字出现，再按一下接着说 · 手动发送","waveform")
+        } else {
+            message("就绪",continuous ? "连续听写 · 点击输入框，按一下开始":"点击输入框，按一下开始","waveform")
+        }
     }
     func closeLink(_ reason:String){
+        discardContinuation()
         connected=false
         if phase != .idle {abort("连接已停止",stopKey:false)}
         serial?.stop(reason)
@@ -133,6 +170,7 @@ final class Control {
             s.showStandby()
         },end:{[weak self] reason in
             guard let s=self else{return}
+            s.discardContinuation()
             s.connected=false;s.serial=nil
             if s.phase != .idle {s.abort("蓝牙已断开",stopKey:false)}
             if !s.paused && !s.leaving && !s.suspended {
@@ -143,8 +181,8 @@ final class Control {
         s.statusSink={ [weak self] flag,t in self?.report(flag,t) }
         serial=s;s.start()
     }
-    func reset(){
-        activeTarget=nil;confirm=nil;phase = .idle;blockedUntil=elapsed+2.5;updateMenu()
+    func reset(cooldown:Double=2.5){
+        activeTarget=nil;confirm=nil;phase = .idle;blockedUntil=elapsed+cooldown;updateMenu()
         if let x=utility {ProcessInfo.processInfo.endActivity(x);utility=nil}
     }
     func showLock(_ duration:Double){
@@ -227,17 +265,28 @@ final class Control {
     func report(_ b:UInt8,_ t:Double){
         let previous=lastPulse;lastPulse=t
         guard connected,!paused,!leaving,!suspended else{return}
-        if phase != .idle && (t-previous>=0.85 || elapsed-t>0.4) {abort("状态延迟");return}
+        if t-previous>=0.85 || elapsed-t>0.4 {
+            discardContinuation()
+            if phase != .idle {abort("状态延迟");return}
+        }
         guard filter.receive(b,t,now:elapsed),!display.tracking else{return}
         guard !latch.locked else{logEvent("blocked_locked");showLock(3);return}
         guard t>=blockedUntil,verifyLink() else{return}
         logEvent("short_press",["stage":phase.rawValue])
+        // A pulse can arrive between timer ticks. Never enqueue it for later.
+        if continuous && phase == .settling {
+            guard elapsed-entered<15,elapsed-entered>=0.45,
+                  HAL.consumer(virtual) == .idle,valid(),let dst=activeTarget else{return}
+            finishSegment(dst)
+        }
         switch phase {
         case .idle:
+            checkContinuation()
             guard authorized(),route?.ok==true,virtual != 0 else {
                 message("设备未就绪","请检查蓝牙和系统权限","mic.slash",3,.systemOrange);return
             }
             guard HAL.consumer(virtual) == .idle else{
+                discardContinuation()
                 logEvent("rejected",["guard":"mic_busy"])
                 message("麦克风被占用","请先结束已有的语音输入","mic.slash",3,.systemOrange);return
             }
@@ -247,18 +296,37 @@ final class Control {
                 noticeUntil=elapsed+1.8
                 return
             }
-            guard let bound=Target(benchOnly:benchOnly) else{
+            let bound:Target
+            let baseline:TextState
+            if let old=continuation {
+                guard old.target.matches(),old.target.mode == .continuous else {
+                    discardContinuation();showStandby();return
+                }
+                bound=old.target
+                if bound.manualOnly {baseline=bound.original}
+                else {
+                    guard let s=bound.snapshot(),s.safe else {
+                        discardContinuation();showStandby();return
+                    }
+                    baseline=s
+                }
+                continuation=nil
+            } else if let fresh=Target(benchOnly:benchOnly,mode:display.mode) {
+                bound=fresh;baseline=fresh.original
+                faults=serial?.faults ?? -1
+            } else{
                 if isWeChatBundle(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") {
                     message("请先点击输入框","鼠标留在微信输入区，再按一下","cursorarrow.click",3.2,.systemOrange);return
                 }
                 message("未启动","请点一下普通输入框再试","exclamationmark.circle",2.6,.systemOrange);return
             }
             finishedAtClick=nil
-            faults=serial?.faults ?? -1
-            activeTarget=bound;confirm=bound.manualOnly ? nil:Confirmation(base:bound.original)
+            activeTarget=bound
+            confirm=display.mode.allowsReturn(inChat:bound.manualOnly) ? Confirmation(base:baseline):nil
+            if continuous {bound.forgetBaseline()}
             phase = .opening;entered=elapsed;total=0;errors=0
             utility=ProcessInfo.processInfo.beginActivity(options:.userInitiatedAllowingIdleSystemSleep,reason:"用户主动语音输入")
-            guard valid(),bound.press(.start,expected:bound.original,expires:t+0.37) else{abort("输入框或快捷键不可用",stopKey:false);return}
+            guard valid(),bound.press(.start,expected:baseline,expires:t+0.37) else{abort("输入框或快捷键不可用",stopKey:false);return}
             logEvent("start_key");menuStatus("正在准备","等菜单栏显示「收音中」再开口","mic")
         case .recording:
             guard valid(),HAL.consumer(virtual) == .weType,elapsed-lastAudio<0.7 else{abort("焦点或收音变化");return}
@@ -266,15 +334,20 @@ final class Control {
             guard total>30,errors==0,activeTarget?.press(.stop,expires:t+0.37)==true else{abort("未完成收音");return}
             logEvent("stop_key")
             phase = .settling;entered=elapsed
+            if continuous {
+                menuStatus("正在转写","等文字出现和「可继续」，再按一下接着说","ellipsis.bubble")
+                return
+            }
             menuStatus("正在转写",activeTarget?.manualOnly==true ? "微信请核对文字后手动发送":"请等菜单栏显示「确认文字」","ellipsis.bubble")
         case .ready:
             if elapsed-entered>=20,valid() {finishDraft("review_timeout");return}
-            guard activeTarget?.manualOnly==false, t>=visibleAt,valid(),let dst=activeTarget,revision==dst.revision,let current=dst.snapshot(),
+            guard !continuous,activeTarget?.manualOnly==false, t>=visibleAt,valid(),let dst=activeTarget,revision==dst.revision,let current=dst.snapshot(),
                   confirm?.consume(current,stamp:t,now:elapsed,idle:HAL.consumer(virtual) == .idle,focus:dst.matches())==true,
                   dst.revision==revision,serial?.faults==faults,
                   dst.press(.confirm,expected:current,expires:t+0.38) else{abort("内容变化或确认过早");return}
             logEvent("return_key");reset()
             menuStatus("已按回车","本次输入完成","checkmark.circle",hold:1.6)
+        case .opening where continuous: abort("启动期间再次按键")
         case .settling where activeTarget?.manualOnly==true: return
         case .opening,.settling:abort("确认过早")
         }
@@ -287,14 +360,18 @@ final class Control {
         if elapsed>=nextMonitor {
             nextMonitor=elapsed+0.8
             guard verifyLink() else{return}
+            // No polling of window contents or high-frequency Core Audio scans
+            // between segments. Full identity is rechecked on the next press.
+            checkContinuation()
+            if continuation != nil && HAL.consumer(virtual) != .idle {discardContinuation()}
         }
         guard phase != .idle else{idleStatus();return}
         if elapsed<nextPoll {return};nextPoll=elapsed+0.085
         guard linkHealthy(),let dst=activeTarget else {abort("连接变化");return}
         guard dst.matches() else {
-            // A WeChat click invalidates the window binding. Once the second
-            // press stopped audio, there is no pending Return to protect.
-            if phase == .settling && dst.manualOnly {finishDraft("wechat_stopped")}
+            // Manual sending has no pending Return. Finish quietly only if
+            // the virtual input can also be confirmed idle.
+            if phase == .settling && (continuous || dst.manualOnly) {finishDraft("focus_after_stop")}
             else {abort("焦点变化",stopKey:false)}
             return
         }
@@ -315,6 +392,12 @@ final class Control {
         case .settling:
             if age>15 && reader == .idle {finishDraft("transcript_timeout");return}
             if age>15 || reader == .other {abort("未取得稳定转写");return}
+            if continuous {
+                if reader == .idle && age>=0.45 && elapsed-filter.accepted>=0.9 {
+                    finishSegment(dst)
+                }
+                return
+            }
             if dst.manualOnly {
                 if reader == .idle && age>=0.45 {
                     logEvent("manual_finish");reset()

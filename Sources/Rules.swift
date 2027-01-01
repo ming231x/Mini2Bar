@@ -93,7 +93,21 @@ struct ChatPanel {
     }
 }
 
-// A WeChat click can start one session. A fresh press alone never re-arms it.
+enum DictationMode:String {
+    case continuous, review
+    static let preference="dictationMode"
+    static func load(_ defaults:UserDefaults = .standard)->Self {
+        // Only an explicit choice can enable the legacy Return path.
+        Self(rawValue:defaults.string(forKey:preference) ?? "") ?? .continuous
+    }
+    func save(_ defaults:UserDefaults = .standard) {
+        defaults.set(rawValue,forKey:Self.preference)
+    }
+    func allowsReturn(inChat:Bool)->Bool { self == .review && !inChat }
+}
+
+// One click can bind one WeChat window. Only the existing validated binding
+// can span multiple segments in continuous mode; it cannot be recreated.
 struct ComposerClick {
     private(set) var previous:UInt32?
     mutating func claim(serial:UInt32,age:Double,window:CGRect,pointer:CGPoint)->Bool {

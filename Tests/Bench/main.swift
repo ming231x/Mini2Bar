@@ -9,7 +9,7 @@ let area=NSTextView(frame:NSMakeRect(25,93,450,68))
 
 let status=NSTextField(labelWithString:"只在本机测试，不会发给别人")
 let label=NSTextField(labelWithString:"语音输入测试")
-let note=NSTextField(wrappingLabelWithString:"按一下开始说话，说完再按一下。\n看到「确认文字」后，文字正确就按最后一下。")
+let note=NSTextField(wrappingLabelWithString:"按一下开始说话，说完再按一下。\n连续听写显示「可继续」后，下一按开始新一段。")
 let dst:NSView=a ? line:area
 
 var count=0

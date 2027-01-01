@@ -66,3 +66,16 @@ verify(ChatPanel.match([mini,large],focus:mini.bounds)==nil,"do not substitute a
 verify(ChatPanel.match([large],focus:another.bounds)==nil,"known focus mismatch is not missing geometry")
 verify(isWeChatBundle("com.tencent.xinwechat") && isWeChatBundle("com.tencent.xinWeChat"),"bundle case never enables Return for WeChat")
 verify(!isWeChatBundle("com.tencent.xinWeChat.widget"),"only the exact chat identifier uses compatibility mode")
+
+let suiteName="Mini2Bar.Tests."+UUID().uuidString
+let suite=UserDefaults(suiteName:suiteName)!
+verify(DictationMode.load(suite) == .continuous,"first launch defaults to manual sending")
+DictationMode.review.save(suite)
+verify(DictationMode.load(suite) == .review,"explicit review preference persists")
+DictationMode.continuous.save(suite)
+verify(DictationMode.load(suite) == .continuous,"continuous preference persists")
+suite.set("unexpected",forKey:DictationMode.preference)
+verify(DictationMode.load(suite) == .continuous,"unknown mode fails to manual send")
+suite.removePersistentDomain(forName:suiteName)
+verify(!DictationMode.continuous.allowsReturn(inChat:false) && !DictationMode.continuous.allowsReturn(inChat:true),"continuous targets never allow Return")
+verify(!DictationMode.review.allowsReturn(inChat:true) && DictationMode.review.allowsReturn(inChat:false),"only ordinary review targets allow Return")
