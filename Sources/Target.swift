@@ -49,6 +49,10 @@ private let watchCallback:AXObserverCallback={_,_,name,ptr in
 }
 
 final class Target {
+    // Same anonymous counter as the existing WeChat composer guard.
+    static var leftClicks:UInt32 {
+        CGEventSource.counterForEventType(.combinedSessionState,eventType:.leftMouseDown)
+    }
     let pid:pid_t
     let app:AXUIElement
     let window:AXUIElement

@@ -15,6 +15,9 @@ final class Control {
     var confirm:Confirmation?
     var filter=PulseFilter()
     var latch=SafetyLatch()
+    // An abandoned review must never turn the next stale confirmation into a start.
+    private var finishedAtClick:UInt32?
+    private var holdReason=""  // fixed UI string; cleared on recovery
     var faults=0, revision=0
     var pcm=false
     var visibleAt=Double.infinity, entered=0.0, lastMeter=0.0, lastAudio=0.0
@@ -57,12 +60,22 @@ final class Control {
         display.status(value,detail,icon,flash:time,color:color)
         updateMenu()
     }
+    // All normal dictation states are menu-only. A completed state
+    // can still stay in the menu bar briefly before returning to standby.
+    private func menuStatus(_ title:String,_ detail:String,_ icon:String,hold:Double=0) {
+        message(title,detail,icon)
+        if hold>0 {noticeUntil=elapsed+hold}
+    }
     func idleStatus(){
         if paused {message("已暂停","点击菜单继续","pause.circle");return}
         if connected && elapsed>noticeUntil && phase == .idle {
-            if latch.locked {showLock(0);return}
-            message("就绪","点击输入框，按一下开始","waveform")
+            showStandby()
         }
+    }
+    // Silent menu updates also dismiss any previous, persistent session HUD.
+    func showStandby(){
+        if latch.locked {showLock(0);return}
+        message("就绪","点击输入框，按一下开始","waveform")
     }
     func closeLink(_ reason:String){
         connected=false
@@ -117,8 +130,7 @@ final class Control {
         let s=Serial(r,ready:{[weak self] in
             guard let s=self,!s.paused,!s.leaving else{return}
             s.connected=true;s.blockedUntil=max(s.blockedUntil,elapsed+0.8);s.lastPulse=elapsed
-            if s.latch.locked {s.showLock(3)}
-            else {s.message("就绪","点击输入框，按一下开始","waveform",2)}
+            s.showStandby()
         },end:{[weak self] reason in
             guard let s=self else{return}
             s.connected=false;s.serial=nil
@@ -136,23 +148,36 @@ final class Control {
         if let x=utility {ProcessInfo.processInfo.endActivity(x);utility=nil}
     }
     func showLock(_ duration:Double){
-        message("已锁定","请点菜单栏「已锁定」→「恢复使用」","lock.fill",duration,.systemOrange)
+        message("待恢复","\(holdReason) · 停止听写后点「恢复使用」","pause.circle",duration,.systemOrange)
     }
     func resumeAfterCancellation(){
         guard phase == .idle,latch.locked else{return}
         guard latch.resume(idle:virtual != 0 && CheckVirtual()==virtual && HAL.consumer(virtual) == .idle) else{
-            message("已锁定","请先结束听写，再点「恢复使用」","lock.fill",3,.systemOrange);return
+            message("待恢复","请先结束听写，再点「恢复使用」","pause.circle",3,.systemOrange);return
         }
-        filter=PulseFilter();blockedUntil=elapsed+1
+        holdReason="";filter=PulseFilter();blockedUntil=elapsed+1
         logEvent("unlocked")
         info="";noticeUntil=0;updateMenu()
         if paused {toggle()}
-        else if connected {message("就绪","点击输入框，按一下开始","waveform",1.8)}
+        else if connected {showStandby()}
         else {message("正在连接","正在连接麦克风","arrow.triangle.2.circlepath")}
+    }
+    // This is only for a finished, silent session. Keep the hard latch on
+    // interruption, unknown microphone state or a live recording.
+    private func finishDraft(_ reason:String) {
+        guard (phase == .settling || phase == .ready), !pcm, virtual != 0,
+              CheckVirtual()==virtual, HAL.consumer(virtual) == .idle else {
+            abort("未能确认听写结束",stopKey:false);return
+        }
+        finishedAtClick=Target.leftClicks
+        logEvent("draft_kept",["reason":reason])
+        reset()
+        showStandby()
     }
     func abort(_ reason:String,stopKey:Bool=true){
         guard phase != .idle else{return}
         let was=phase
+        holdReason=reason
         latch.trip()
         phase = .idle
         stopFeed()
@@ -163,7 +188,7 @@ final class Control {
         logEvent("cancel",["reason":reason,"stage":was.rawValue])
         reset()
         logEvent("locked")
-        if needsStop {message("已锁定","未回车，请先手动结束听写","lock.fill",4,.systemOrange)}
+        if needsStop {message("待恢复","请先手动结束听写，再点「恢复使用」","pause.circle",4,.systemOrange)}
         else {showLock(4)}
     }
     func measure(){
@@ -192,12 +217,13 @@ final class Control {
         }
         return true
     }
-    func valid()->Bool{
+    func linkHealthy()->Bool{
         guard connected,let r=route,r.ok,serial?.faults==faults,
               elapsed-lastPulse<0.85,!paused,!suspended,!leaving,
-              r.state()["in.runningSomewhere"]=="0",activeTarget?.matches()==true else{return false}
+              r.state()["in.runningSomewhere"]=="0" else{return false}
         return true
     }
+    func valid()->Bool{linkHealthy() && activeTarget?.matches()==true}
     func report(_ b:UInt8,_ t:Double){
         let previous=lastPulse;lastPulse=t
         guard connected,!paused,!leaving,!suspended else{return}
@@ -215,32 +241,40 @@ final class Control {
                 logEvent("rejected",["guard":"mic_busy"])
                 message("麦克风被占用","请先结束已有的语音输入","mic.slash",3,.systemOrange);return
             }
+            if let click=finishedAtClick,click==Target.leftClicks {
+                logEvent("blocked_retry")
+                message("请点输入框","上次听写已结束，点一下输入框再开始","cursorarrow.click")
+                noticeUntil=elapsed+1.8
+                return
+            }
             guard let bound=Target(benchOnly:benchOnly) else{
                 if isWeChatBundle(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") {
                     message("请先点击输入框","鼠标留在微信输入区，再按一下","cursorarrow.click",3.2,.systemOrange);return
                 }
                 message("未启动","请点一下普通输入框再试","exclamationmark.circle",2.6,.systemOrange);return
             }
+            finishedAtClick=nil
             faults=serial?.faults ?? -1
             activeTarget=bound;confirm=bound.manualOnly ? nil:Confirmation(base:bound.original)
             phase = .opening;entered=elapsed;total=0;errors=0
             utility=ProcessInfo.processInfo.beginActivity(options:.userInitiatedAllowingIdleSystemSleep,reason:"用户主动语音输入")
             guard valid(),bound.press(.start,expected:bound.original,expires:t+0.37) else{abort("输入框或快捷键不可用",stopKey:false);return}
-            logEvent("start_key");message("正在准备","请稍等","mic", -1)
+            logEvent("start_key");menuStatus("正在准备","等菜单栏显示「收音中」再开口","mic")
         case .recording:
             guard valid(),HAL.consumer(virtual) == .weType,elapsed-lastAudio<0.7 else{abort("焦点或收音变化");return}
             stopFeed()
             guard total>30,errors==0,activeTarget?.press(.stop,expires:t+0.37)==true else{abort("未完成收音");return}
             logEvent("stop_key")
             phase = .settling;entered=elapsed
-            message("正在转写",activeTarget?.manualOnly==true ? "请等文字出来，微信手动发送":"先别按，等文字出来","ellipsis.bubble",-1)
+            menuStatus("正在转写",activeTarget?.manualOnly==true ? "微信请核对文字后手动发送":"请等菜单栏显示「确认文字」","ellipsis.bubble")
         case .ready:
+            if elapsed-entered>=20,valid() {finishDraft("review_timeout");return}
             guard activeTarget?.manualOnly==false, t>=visibleAt,valid(),let dst=activeTarget,revision==dst.revision,let current=dst.snapshot(),
                   confirm?.consume(current,stamp:t,now:elapsed,idle:HAL.consumer(virtual) == .idle,focus:dst.matches())==true,
                   dst.revision==revision,serial?.faults==faults,
                   dst.press(.confirm,expected:current,expires:t+0.38) else{abort("内容变化或确认过早");return}
             logEvent("return_key");reset()
-            message("已按回车","本次输入完成","checkmark.circle",1.6)
+            menuStatus("已按回车","本次输入完成","checkmark.circle",hold:1.6)
         case .settling where activeTarget?.manualOnly==true: return
         case .opening,.settling:abort("确认过早")
         }
@@ -256,7 +290,14 @@ final class Control {
         }
         guard phase != .idle else{idleStatus();return}
         if elapsed<nextPoll {return};nextPoll=elapsed+0.085
-        guard valid(),let dst=activeTarget else {abort("焦点或连接变化");return}
+        guard linkHealthy(),let dst=activeTarget else {abort("连接变化");return}
+        guard dst.matches() else {
+            // A WeChat click invalidates the window binding. Once the second
+            // press stopped audio, there is no pending Return to protect.
+            if phase == .settling && dst.manualOnly {finishDraft("wechat_stopped")}
+            else {abort("焦点变化",stopKey:false)}
+            return
+        }
         let reader=HAL.consumer(virtual),age=elapsed-entered
         switch phase {
         case .opening:
@@ -265,18 +306,19 @@ final class Control {
                 pcm=true;lastMeter=elapsed;lastAudio=elapsed
                 phase = .recording;entered=elapsed
                 logEvent("pcm_on",["WeType":true])
-                message("请说话",dst.manualOnly ? "再按一下停止，微信请手动发送":"说完按一下停止","waveform.circle.fill",-1,.systemRed)
+                menuStatus("收音中","再次短按对频键可停止收音","waveform.circle.fill")
             }else if reader == .other || age>4.5 {abort("请检查输入法麦克风设置")}
         case .recording:
             if reader != .weType || age>120 {abort("收音已结束或超时");return}
             if elapsed-lastMeter>0.24 {measure()}
             if errors>0 || elapsed-lastAudio>0.85 {abort("音频异常")}
         case .settling:
+            if age>15 && reader == .idle {finishDraft("transcript_timeout");return}
             if age>15 || reader == .other {abort("未取得稳定转写");return}
             if dst.manualOnly {
                 if reader == .idle && age>=0.45 {
                     logEvent("manual_finish");reset()
-                    message("已停止","请在微信核对文字，手动发送","checkmark.circle",3)
+                    menuStatus("已停止","请在微信核对文字，手动发送","checkmark.circle",hold:3)
                 }
                 return
             }
@@ -286,12 +328,15 @@ final class Control {
                 logEvent("review")
             }
         case .ready:
-            guard age<20,reader == .idle,revision==dst.revision,dst.snapshot()==confirm?.candidate else{
-                abort("文字、光标变化或超时");return
+            guard reader == .idle else{abort("麦克风状态变化");return}
+            if age>=20 {finishDraft("review_timeout");return}
+            guard let current=dst.snapshot() else {abort("输入框不可读取");return}
+            if revision != dst.revision || current != confirm?.candidate {
+                finishDraft("draft_edited");return
             }
             if age>=1.10 && !visibleAt.isFinite {
                 visibleAt=elapsed;logEvent("can_return")
-                message("确认文字","文字正确就再按一下回车","return",-1)
+                menuStatus("确认文字","核对文字后可再按一下回车","return")
             }
         case .idle:break
         }
